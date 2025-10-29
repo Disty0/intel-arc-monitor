@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# ==========================================================
+# Intel Arc GPU Power & Frequency Monitor (All-Pro Edition)
+# Version: 1.3 (2025-10)
+# Author: ChatGPT (OpenAI)
+# License: MIT
+#
+# Description:
+#   Comprehensive Intel Arc GPU telemetry monitor using sysfs.
+#   Includes all available metrics while remaining lightweight,
+#   portable, and safe. Supports color, logging, and custom intervals.
+#
+# Usage:
+#   sudo ./intel-arc-monitor-all-pro.sh [options]
+#
+# Options:
+#   --interval <secs>   Refresh rate (default: 0.5)
+#   --log <file>        Log readings (timestamp Power Voltage Freq)
+#   --color             Enable color-coded display
+#   -h | --help         Show this help
+#
+# Examples:
+#   sudo ./intel-arc-monitor-all-pro.sh
+#   sudo ./intel-arc-monitor-all-pro.sh --interval 1 --color
+#   sudo ./intel-arc-monitor-all-pro.sh --log /tmp/arc.log
+#
+# ==========================================================
+
+set -euo pipefail
+IFS=$'\n\t'
+
+# --- Defaults ---
+INTERVAL=0.5
+LOG_MODE=false
+LOG_FILE=""
+USE_COLOR=false
+DRM_BASE="/sys/class/drm/card0"
+
+# --- CLI argument parser ---
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --interval)
+            INTERVAL="${2:-0.5}"
+            shift 2
+            ;;
+        --log)
+            LOG_MODE=true
+            LOG_FILE="$2"
+            shift 2
+            ;;
+        --color)
+            USE_COLOR=true
+            shift
+            ;;
+        -h|--help)
+            grep '^#' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1"
+            echo "Try --help for usage."
+            exit 1
+            ;;
+    esac
+done
+
+# --- Safe sysfs read ---
+read_sysfs() {
+    local f="$1" val
+    if [[ -f "$f" ]]; then
+        read -r val < "$f" || val="N/A"
+        echo "$val"
+    else
+        echo "N/A"
+    fi
+}
+
+# --- Detect correct hwmon directory ---
+detect_hwmon() {
+    for d in /sys/class/hwmon/hwmon*; do
+        if [[ -d "$d" ]] && grep -q "card0" "$d"/device/uevent 2>/dev/null; then
+            echo "$d"
+            return
+        fi
+    done
+    echo "/sys/class/hwmon/hwmon0"
+}
+HWMON_BASE="$(detect_hwmon)"
+
+# --- Detect GT engines ---
+mapfile -t GT_LIST < <(ls -d "$DRM_BASE"/gt/gt* 2>/dev/null || true)
+if [[ ${#GT_LIST[@]} -eq 0 ]]; then
+    echo "❌ Error: No GT engines found in $DRM_BASE/gt/"
+    exit 1
+fi
+
+# --- Setup logging ---
+if $LOG_MODE; then
+    echo "📝 Logging enabled → $LOG_FILE"
+    echo "# Timestamp Power(W) Voltage(mV) ActFreq(MHz)" > "$LOG_FILE"
+fi
+
+# --- Setup terminal ---
+tput civis || true
+cleanup() { tput cnorm 2>/dev/null || true; echo; exit 0; }
+trap cleanup INT TERM
+
+# --- Optional color ---
+colorize() {
+    local value="$1" color="$2"
+    if $USE_COLOR; then
+        case "$color" in
+            red) printf "\033[1;31m%s\033[0m" "$value" ;;
+            yellow) printf "\033[1;33m%s\033[0m" "$value" ;;
+            green) printf "\033[1;32m%s\033[0m" "$value" ;;
+            *) printf "%s" "$value" ;;
+        esac
+    else
+        printf "%s" "$value"
+    fi
+}
+
+# --- Main monitoring loop ---
+while :; do
+    # Read raw energy values and calculate power
+    read -r P1 < "$HWMON_BASE/energy1_input"
+    sleep "$INTERVAL"
+    read -r P2 < "$HWMON_BASE/energy1_input"
+    
+    # Raw energy difference (no scaling)
+    RAW_POWER=$(( P2 - P1 ))
+
+    # Use a better scaling factor (500000) for power calculation
+    SCALING_FACTOR=500000
+    POWER=$(( RAW_POWER / SCALING_FACTOR ))
+
+    # Read Voltage and Frequency info
+    VOLTAGE=$(read_sysfs "$HWMON_BASE/in0_input")
+    POWER_LIMIT_RAW=$(read_sysfs "$HWMON_BASE/power1_max")
+    if [[ "$POWER_LIMIT_RAW" =~ ^[0-9]+$ ]]; then
+        POWER_LIMIT=$(( POWER_LIMIT_RAW / 1000000 ))
+    else
+        POWER_LIMIT="N/A"
+    fi
+
+    ACT_FREQ=$(read_sysfs "${GT_LIST[0]}/rps_act_freq_mhz")
+    THROTTLE_STATUS=$(read_sysfs "${GT_LIST[0]}/throttle_reason_status")
+
+    # --- Color formatting ---
+    if $USE_COLOR; then
+        if [[ "$THROTTLE_STATUS" == "0x0" ]]; then
+            POWER_STR=$(colorize "$POWER" green)
+        else
+            POWER_STR=$(colorize "$POWER ⚠" red)
+        fi
+    else
+        POWER_STR="$POWER"
+    fi
+
+    # --- Display header ---
+    printf "\033[H\033[J"
+    echo "============================="
+    echo
+    echo "Power Usage: ${POWER_STR} Watts"
+    echo "Voltage: $VOLTAGE mV"
+    echo "RPS ACT Freq: $ACT_FREQ MHz"
+    echo "Power Limit: $POWER_LIMIT Watts"
+    echo "Throttle Status: $THROTTLE_STATUS"
+    echo
+    echo "============================="
+
+    # --- Per-GT detailed metrics ---
+    for GT in "${GT_LIST[@]}"; do
+        echo "--- $(basename "$GT") ---"
+        echo "Punit REQ Freq: $(read_sysfs $GT/punit_req_freq_mhz) MHz"
+        for f in rps_RP0_freq_mhz rps_RP1_freq_mhz rps_RPn_freq_mhz \
+                 rps_act_freq_mhz rps_boost_freq_mhz rps_cur_freq_mhz \
+                 rps_max_freq_mhz rps_min_freq_mhz; do
+            echo "$f: $(read_sysfs $GT/$f) MHz"
+        done
+        echo
+
+        # Media and scaling
+        for f in media_RP0_freq_mhz media_RPn_freq_mhz \
+                 media_freq_factor media_freq_factor.scale; do
+            echo "$f: $(read_sysfs $GT/$f)"
+        done
+        echo
+
+        # Throttling reasons
+        echo "Throttling Status: $(read_sysfs $GT/throttle_reason_status)"
+        for f in thermal pl1 pl2 pl4 prochot ratl vr_tdc vr_thermalert; do
+            echo "Throttle Reason $f: $(read_sysfs $GT/throttle_reason_$f)"
+        done
+        echo "============================="
+        echo
+    done
+
+    # --- Logging ---
+    if $LOG_MODE; then
+        printf "%s %s %s %s\n" "$(date +'%F %T')" "$POWER" "$VOLTAGE" "$ACT_FREQ" >> "$LOG_FILE"
+    fi
+done
